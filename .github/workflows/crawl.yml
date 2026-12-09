@@ -2,8 +2,10 @@ name: Daily Stock Flow Scraper
 
 on:
   schedule:
-    # 台灣時間每天 22:15 = UTC 14:15（若只想週一到週五跑，可改為 '15 14 * * 1-5'）
-    - cron: '15 14 * * *'
+    # 台灣時間 22:30 / 22:40 / 22:50 = UTC 14:30 / 14:40 / 14:50
+    - cron: '30 14 * * *'
+    - cron: '40 14 * * *'
+    - cron: '50 14 * * *'
   workflow_dispatch:
 
 jobs:
