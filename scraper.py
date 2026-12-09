@@ -18,7 +18,6 @@ HEADERS = {
         "Chrome/126.0.0.0 Safari/537.36"
     ),
     "Referer": "https://fubon-ebrokerdj.fbs.com.tw/",
-    "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
 }
 
 
@@ -36,29 +35,33 @@ def get_worksheet(sheet_id: str, tab_name: str = "data"):
 
 def parse_number(text: str) -> float | None:
     cleaned = re.sub(r"[,，\s]", "", text or "")
-    if not cleaned or not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", cleaned):
+    if not cleaned:
         return None
-    return float(cleaned)
-
-
-def format_num(val: float) -> int | float:
-    return int(val) if float(val).is_integer() else round(val, 2)
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
 
 
 def extract_date_str(soup: BeautifulSoup) -> str:
-    m_upd = re.search(r"最後更新日[:：]?\s*(20\d{2})[/-](\d{1,2})[/-](\d{1,2})", soup.get_text(" ", strip=True))
-    if m_upd:
-        return f"{int(m_upd.group(1)):04d}/{int(m_upd.group(2)):02d}/{int(m_upd.group(3)):02d}"
-
     full_text = soup.get_text(" ", strip=True)
+    # 優先抓 YYYY/MM/DD 或 YYYY-MM-DD
     m = re.search(r"(20\d{2})[/-](\d{1,2})[/-](\d{1,2})", full_text)
     if m:
-        return f"{int(m.group(1)):04d}/{int(m.group(2)):02d}/{int(m.group(3)):02d}"
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        return f"{y:04d}/{mo:02d}/{d:02d}"
+
+    # 備援抓民國年如 115/12/08
+    m_roc = re.search(r"\b(1\d{2})[/-](\d{1,2})[/-](\d{1,2})\b", full_text)
+    if m_roc:
+        y = int(m_roc.group(1)) + 1911
+        mo, d = int(m_roc.group(2)), int(m_roc.group(3))
+        return f"{y:04d}/{mo:02d}/{d:02d}"
 
     return datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y/%m/%d")
 
 
-def fetch_net_buy_sell(stock_code: str) -> tuple[str, int | float]:
+def fetch_net_buy_sell(stock_code: str) -> tuple[str, float, str]:
     url = BASE_URL.format(code=stock_code)
     resp = requests.get(url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
@@ -74,32 +77,35 @@ def fetch_net_buy_sell(stock_code: str) -> tuple[str, int | float]:
         cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
         if not cells:
             continue
+        row_joined = "".join(cells)
 
-        for idx, cell in enumerate(cells):
-            if "合計買超張數" in cell and buy_total is None:
-                for nxt in cells[idx + 1 :]:
-                    num = parse_number(nxt)
-                    if num is not None:
-                        buy_total = num
-                        break
+        if "合計買超" in row_joined:
+            nums = [parse_number(c) for c in cells if parse_number(c) is not None]
+            if nums:
+                buy_total = nums[-1]
 
-            if "合計賣超張數" in cell and sell_total is None:
-                for nxt in cells[idx + 1 :]:
-                    num = parse_number(nxt)
-                    if num is not None:
-                        sell_total = num
-                        break
+        if "合計賣超" in row_joined:
+            nums = [parse_number(c) for c in cells if parse_number(c) is not None]
+            if nums:
+                sell_total = nums[-1]
 
     if buy_total is None or sell_total is None:
-        raise ValueError("找不到合計買超張數或合計賣超張數")
+        raise ValueError("找不到合計買超或合計賣超數值（可能頁面結構不同或非有效代號）")
 
-    diff = buy_total - sell_total
-    return date_str, format_num(diff)
+    net_diff = buy_total - sell_total
+    if float(net_diff).is_integer():
+        net_val: float | int = int(net_diff)
+    else:
+        net_val = round(net_diff, 2)
+
+    return date_str, net_val, f"{int(buy_total) if buy_total.is_integer() else buy_total}-{int(sell_total) if sell_total.is_integer() else sell_total}"
 
 
 def get_target_codes() -> list[str]:
-    # 先用 1101 與 2330 驗證；確認數字正確後再擴充代號清單
-    return ["1101", "2330"]
+    # 建議先用少量代號驗證抓取值是否與網頁一致；確認無誤後再擴充為完整代號清單
+    codes = ["1101", "2330"]
+    valid = [c.strip() for c in codes if c.strip().isdigit() and int(c.strip()) >= 1101]
+    return sorted(valid, key=lambda x: int(x))
 
 
 def main():
@@ -107,14 +113,14 @@ def main():
     ws = get_worksheet(sheet_id, "data")
 
     codes = get_target_codes()
-    rows = [["股票代號", "日期", "合計買賣超", "狀態"]]
+    rows = [["股票代號", "日期", "合計買賣超", "買賣明細", "狀態"]]
 
     for code in codes:
         try:
-            date_str, net_val = fetch_net_buy_sell(code)
-            rows.append([code, date_str, net_val, "OK"])
+            date_str, net_val, detail = fetch_net_buy_sell(code)
+            rows.append([code, date_str, net_val, detail, "OK"])
         except Exception as exc:
-            rows.append([code, "", "", f"ERR: {exc}"])
+            rows.append([code, "", "", "", f"ERR: {exc}"])
         time.sleep(1.0)
 
     ws.clear()
