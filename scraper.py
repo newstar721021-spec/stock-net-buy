@@ -2,15 +2,21 @@ import json
 import os
 import re
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import gspread
+import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 from google.oauth2.service_account import Credentials
 
-BASE_URL = "https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco_{code}.djhtm"
+OUT_FILE = "data/主力淨買超.csv"
+SAVE_CSV = False  # 需要同時存本機 CSV 可改為 True
+
+URL = "https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco_{code}.djhtm"
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -20,6 +26,14 @@ HEADERS = {
     "Referer": "https://fubon-ebrokerdj.fbs.com.tw/",
     "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
 }
+
+INCLUDE_OTC = True
+INCLUDE_INNOVATION = True
+START_CODE = "1101"
+WORKERS = 5
+SLEEP_SEC = 0.25
+TIMEOUT = 15
+CUSTOM_FILE = "stocks.csv"
 
 
 def get_worksheet(sheet_id: str, tab_name: str = "data"):
@@ -34,85 +48,210 @@ def get_worksheet(sheet_id: str, tab_name: str = "data"):
     return client.open_by_key(sheet_id).worksheet(tab_name)
 
 
-def parse_number(text: str) -> float | None:
+def parse_int(text: str) -> int | None:
     cleaned = re.sub(r"[,，\s]", "", text or "")
-    if not cleaned or not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", cleaned):
+    if not cleaned or not re.fullmatch(r"[+-]?\d+", cleaned):
         return None
-    return float(cleaned)
+    return int(cleaned)
 
 
-def format_num(val: float) -> int | float:
-    return int(val) if float(val).is_integer() else round(val, 2)
+def load_custom_list():
+    if not os.path.exists(CUSTOM_FILE):
+        return []
+    try:
+        df = pd.read_csv(CUSTOM_FILE, dtype=str, encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        df = pd.read_csv(CUSTOM_FILE, dtype=str, encoding="cp950")
+    rows = []
+    for _, r in df.iterrows():
+        code = str(r.iloc[0]).strip()
+        name = str(r.iloc[1]).strip() if df.shape[1] > 1 and pd.notna(r.iloc[1]) else ""
+        if re.fullmatch(r"\d{4}", code) and code >= START_CODE:
+            rows.append((code, name, "自訂"))
+    return rows
 
 
-def extract_date_str(soup: BeautifulSoup) -> str:
-    text = soup.get_text(" ", strip=True)
-    m = re.search(r"最後更新日[:：]?\s*(20\d{2})[/-](\d{1,2})[/-](\d{1,2})", text)
-    if m:
-        return f"{int(m.group(1)):04d}/{int(m.group(2)):02d}/{int(m.group(3)):02d}"
-    m2 = re.search(r"(20\d{2})[/-](\d{1,2})[/-](\d{1,2})", text)
-    if m2:
-        return f"{int(m2.group(1)):04d}/{int(m2.group(2)):02d}/{int(m2.group(3)):02d}"
-    return datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y/%m/%d")
+def get_openapi_list():
+    data = requests.get(
+        "https://openapi.twse.com.tw/v1/opendata/t187ap03_L",
+        headers=HEADERS,
+        timeout=30,
+    ).json()
+    rows = []
+    for d in data:
+        code = str(d.get("公司代號", "")).strip()
+        name = str(d.get("公司簡稱", "")).strip()
+        if re.fullmatch(r"\d{4}", code) and code >= START_CODE:
+            rows.append((code, name, "上市"))
+    return rows
 
 
-def fetch_one(stock_code: str):
-    url = BASE_URL.format(code=stock_code)
-    resp = requests.get(url, headers=HEADERS, timeout=20)
-    resp.raise_for_status()
-    resp.encoding = "big5"
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    date_str = extract_date_str(soup)
-
-    buy_total = None
-    sell_total = None
-
-    print(f"--- {stock_code} (len={len(resp.text)}) ---")
+def get_isin_list(mode: int):
+    url = f"https://isin.twse.com.tw/isin/C_public.jsp?strMode={mode}"
+    r = requests.get(url, headers=HEADERS, timeout=30)
+    soup = BeautifulSoup(r.content.decode("cp950", errors="ignore"), "html.parser")
+    rows, markets, section = [], Counter(), ""
     for tr in soup.find_all("tr"):
-        cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
-        if not cells:
+        tds = tr.find_all("td")
+        if not tds:
             continue
-        joined = " | ".join(cells)
-        if any(k in joined for k in ["合計買超", "合計賣超", "平均買超", "平均賣超"]):
-            print("TR:", joined)
+        if len(tds) <= 1:
+            section = tds[0].get_text(strip=True)
+            continue
+        if section != "股票":
+            continue
+        parts = re.split(r"\s+", tds[0].get_text(strip=True), maxsplit=1)
+        code = parts[0]
+        name = parts[1] if len(parts) > 1 else ""
+        market_info = tds[3].get_text(" ", strip=True) if len(tds) > 3 else ""
 
-        for i, c in enumerate(cells):
-            if "合計買超張數" in c:
-                for nxt in cells[i + 1 :]:
-                    n = parse_number(nxt)
-                    if n is not None:
-                        buy_total = n
-                        break
-            if "合計賣超張數" in c:
-                for nxt in cells[i + 1 :]:
-                    n = parse_number(nxt)
-                    if n is not None:
-                        sell_total = n
-                        break
+        if not (re.fullmatch(r"\d{4}", code) and code >= START_CODE):
+            continue
 
-    if buy_total is None or sell_total is None:
-        return date_str, "", "", "", "未抓到合計買超/賣超張數"
+        is_innovation = "創新" in market_info
+        if is_innovation and not INCLUDE_INNOVATION:
+            continue
 
-    diff = format_num(buy_total - sell_total)
-    return date_str, diff, format_num(buy_total), format_num(sell_total), "OK"
+        board = "創新板" if is_innovation else ("上櫃" if mode == 4 else "上市")
+        rows.append((code, name, board))
+        if market_info:
+            markets[market_info] += 1
+    return rows, markets
+
+
+def get_stock_list():
+    # 依代號儲存 (code, name, board)
+    merged: dict[str, tuple[str, str]] = {}
+
+    for code, name, board in load_custom_list():
+        merged[code] = (name, board)
+
+    modes = [(2, "上市／創新板")] + ([(4, "上櫃")] if INCLUDE_OTC else [])
+    for mode, label in modes:
+        try:
+            rows, markets = get_isin_list(mode)
+            print(f"ISIN {label}清單：{len(rows)} 檔 {dict(markets)}", flush=True)
+            for code, name, board in rows:
+                prev_name, prev_board = merged.get(code, ("", ""))
+                merged[code] = (name or prev_name, board or prev_board)
+        except Exception as e:
+            print(f"ISIN {label}清單取得失敗，略過（{e}）", flush=True)
+
+    try:
+        openapi = get_openapi_list()
+        print(f"證交所開放資料：{len(openapi)} 檔", flush=True)
+        for code, name, board in openapi:
+            _, prev_board = merged.get(code, ("", board))
+            merged[code] = (name, prev_board or board)
+    except Exception as e:
+        print(f"證交所開放資料取得失敗，略過（{e}）", flush=True)
+
+    if not merged:
+        raise SystemExit("所有股票清單來源都失敗，結束")
+
+    result = [(code, info[0], info[1]) for code, info in sorted(merged.items(), key=lambda x: int(x[0]))]
+    board_counts = Counter(b for _, _, b in result)
+    print(f"合計 {len(result)} 檔（板別統計：{dict(board_counts)}）", flush=True)
+    return result
+
+
+def extract_date(text: str) -> str | None:
+    m = re.search(r"最後更新日[：:]\s*(\d{4}/\d{1,2}/\d{1,2})", text)
+    if m:
+        y, mo, d = map(int, m.group(1).split("/"))
+        return f"{y:04d}/{mo:02d}/{d:02d}"
+    return None
+
+
+def fetch_one(code: str):
+    """回傳 (資料日期, 淨買超整數)；抓不到回傳 (None, None)。"""
+    for attempt in range(3):
+        try:
+            r = requests.get(URL.format(code=code), headers=HEADERS, timeout=TIMEOUT)
+            r.raise_for_status()
+            html = r.content.decode("cp950", errors="ignore")
+            soup = BeautifulSoup(html, "html.parser")
+            text = soup.get_text(" ", strip=True)
+            day = extract_date(text)
+
+            buy_total = None
+            sell_total = None
+
+            for tr in soup.find_all("tr"):
+                cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+                if not cells:
+                    continue
+                for idx, cell in enumerate(cells):
+                    if "合計買超張數" in cell and buy_total is None:
+                        for nxt in cells[idx + 1 :]:
+                            val = parse_int(nxt)
+                            if val is not None:
+                                buy_total = val
+                                break
+                    if "合計賣超張數" in cell and sell_total is None:
+                        for nxt in cells[idx + 1 :]:
+                            val = parse_int(nxt)
+                            if val is not None:
+                                sell_total = val
+                                break
+
+            if day and buy_total is not None and sell_total is not None:
+                time.sleep(SLEEP_SEC)
+                return day, buy_total - sell_total
+            break
+        except Exception:
+            time.sleep(2 * (attempt + 1))
+
+    time.sleep(SLEEP_SEC)
+    return None, None
 
 
 def main():
+    stocks = get_stock_list()
+    total = len(stocks)
+    print(f"共 {total} 檔，同時抓 {WORKERS} 檔", flush=True)
+
+    results: dict[str, tuple[str, int]] = {}
+    dates = Counter()
+    done = 0
+    start = time.time()
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        futures = {pool.submit(fetch_one, code): code for code, _, _ in stocks}
+        for fut in as_completed(futures):
+            code = futures[fut]
+            d, net = fut.result()
+            if d is not None and net is not None:
+                dates[d] += 1
+                results[code] = (d, net)
+            done += 1
+            if done % 100 == 0 or done == total:
+                print(f"進度 {done}/{total}，已用 {int(time.time() - start)} 秒", flush=True)
+
+    if not results:
+        raise SystemExit("沒有抓到任何資料，結束（不寫入）")
+
+    fallback_day = datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y/%m/%d")
+    sheet_rows = [["股票代號", "名稱", "板別", "日期", "合計買賣超", "狀態"]]
+
+    for code, name, board in stocks:
+        if code in results:
+            d, net = results[code]
+            sheet_rows.append([code, name, board, d, net, "OK"])
+        else:
+            sheet_rows.append([code, name, board, "", "", "NO_DATA"])
+
     sheet_id = os.environ["SHEET_ID"]
     ws = get_worksheet(sheet_id, "data")
-
-    rows = [["股票代號", "日期", "合計買賣超", "狀態", "抓到買超", "抓到賣超"]]
-    for code in ["1101", "2330"]:
-        try:
-            d, diff, b, s, st = fetch_one(code)
-            rows.append([code, d, diff, st, b, s])
-        except Exception as exc:
-            rows.append([code, "", "", f"ERR: {exc}", "", ""])
-        time.sleep(1.0)
-
     ws.clear()
-    ws.update("A1", rows, value_input_option="USER_ENTERED")
+    ws.update("A1", sheet_rows, value_input_option="USER_ENTERED")
+    print(f"已寫入 Google Sheet，共 {len(sheet_rows) - 1} 檔（主日期分佈：{dict(dates)}）。", flush=True)
+
+    if SAVE_CSV:
+        os.makedirs("data", exist_ok=True)
+        df_out = pd.DataFrame(sheet_rows[1:], columns=sheet_rows[0])
+        df_out.to_csv(OUT_FILE, index=False, encoding="utf-8-sig")
+        print(f"已同步存檔至 {OUT_FILE}", flush=True)
 
 
 if __name__ == "__main__":
