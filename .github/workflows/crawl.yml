@@ -1,30 +1,28 @@
-name: Cloud Stock Net Buy Crawler
+name: Daily Stock Flow Scraper
 
 on:
   schedule:
-    - cron: "0 8 * * 1-5"
+    # 台灣時間每天 22:15 = UTC 14:15（若只想週一到週五跑，可改為 '15 14 * * 1-5'）
+    - cron: '15 14 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
-  crawl:
+  scrape:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
 
-      - name: Install packages
+      - name: Install dependencies
         run: pip install -r requirements.txt
 
       - name: Run crawler
         env:
-          GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
+          GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
         run: python scraper.py
