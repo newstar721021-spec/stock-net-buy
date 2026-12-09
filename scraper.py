@@ -14,7 +14,7 @@ from bs4 import BeautifulSoup
 from google.oauth2.service_account import Credentials
 
 OUT_FILE = "data/主力淨買超.csv"
-SAVE_CSV = False  # 需要同時存本機 CSV 可改為 True
+SAVE_CSV = False
 
 URL = "https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco_{code}.djhtm"
 HEADERS = {
@@ -24,14 +24,13 @@ HEADERS = {
         "Chrome/126.0.0.0 Safari/537.36"
     ),
     "Referer": "https://fubon-ebrokerdj.fbs.com.tw/",
-    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
 INCLUDE_OTC = True
 INCLUDE_INNOVATION = True
 START_CODE = "1101"
 WORKERS = 5
-SLEEP_SEC = 0.25
+SLEEP_SEC = 0.2
 TIMEOUT = 15
 CUSTOM_FILE = "stocks.csv"
 
@@ -46,13 +45,6 @@ def get_worksheet(sheet_id: str, tab_name: str = "data"):
     creds = Credentials.from_service_account_info(info, scopes=scopes)
     client = gspread.authorize(creds)
     return client.open_by_key(sheet_id).worksheet(tab_name)
-
-
-def parse_int(text: str) -> int | None:
-    cleaned = re.sub(r"[,，\s]", "", text or "")
-    if not cleaned or not re.fullmatch(r"[+-]?\d+", cleaned):
-        return None
-    return int(cleaned)
 
 
 def load_custom_list():
@@ -120,7 +112,6 @@ def get_isin_list(mode: int):
 
 
 def get_stock_list():
-    # 依代號儲存 (code, name, board)
     merged: dict[str, tuple[str, str]] = {}
 
     for code, name, board in load_custom_list():
@@ -149,61 +140,32 @@ def get_stock_list():
     if not merged:
         raise SystemExit("所有股票清單來源都失敗，結束")
 
-    result = [(code, info[0], info[1]) for code, info in sorted(merged.items(), key=lambda x: int(x[0]))]
+    result = [(code, info[0], info[1]) for code, info in sorted(merged.items(), key=lambda x: x[0])]
     board_counts = Counter(b for _, _, b in result)
     print(f"合計 {len(result)} 檔（板別統計：{dict(board_counts)}）", flush=True)
     return result
 
 
-def extract_date(text: str) -> str | None:
-    m = re.search(r"最後更新日[：:]\s*(\d{4}/\d{1,2}/\d{1,2})", text)
-    if m:
-        y, mo, d = map(int, m.group(1).split("/"))
-        return f"{y:04d}/{mo:02d}/{d:02d}"
-    return None
-
-
 def fetch_one(code: str):
     """回傳 (資料日期, 淨買超整數)；抓不到回傳 (None, None)。"""
+    result = (None, None)
     for attempt in range(3):
         try:
             r = requests.get(URL.format(code=code), headers=HEADERS, timeout=TIMEOUT)
-            r.raise_for_status()
             html = r.content.decode("cp950", errors="ignore")
-            soup = BeautifulSoup(html, "html.parser")
-            text = soup.get_text(" ", strip=True)
-            day = extract_date(text)
-
-            buy_total = None
-            sell_total = None
-
-            for tr in soup.find_all("tr"):
-                cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
-                if not cells:
-                    continue
-                for idx, cell in enumerate(cells):
-                    if "合計買超張數" in cell and buy_total is None:
-                        for nxt in cells[idx + 1 :]:
-                            val = parse_int(nxt)
-                            if val is not None:
-                                buy_total = val
-                                break
-                    if "合計賣超張數" in cell and sell_total is None:
-                        for nxt in cells[idx + 1 :]:
-                            val = parse_int(nxt)
-                            if val is not None:
-                                sell_total = val
-                                break
-
-            if day and buy_total is not None and sell_total is not None:
-                time.sleep(SLEEP_SEC)
-                return day, buy_total - sell_total
+            text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
+            buy = re.search(r"合計買超張數\s*([\d,]+)", text)
+            sell = re.search(r"合計賣超張數\s*([\d,]+)", text)
+            day = re.search(r"最後更新日[：:]\s*(\d{4}/\d{2}/\d{2})", text)
+            if buy and sell:
+                net = int(buy.group(1).replace(",", "")) - int(sell.group(1).replace(",", ""))
+                d_str = day.group(1) if day else datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y/%m/%d")
+                result = (d_str, net)
             break
         except Exception:
             time.sleep(2 * (attempt + 1))
-
     time.sleep(SLEEP_SEC)
-    return None, None
+    return result
 
 
 def main():
@@ -231,9 +193,7 @@ def main():
     if not results:
         raise SystemExit("沒有抓到任何資料，結束（不寫入）")
 
-    fallback_day = datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y/%m/%d")
     sheet_rows = [["股票代號", "名稱", "板別", "日期", "合計買賣超", "狀態"]]
-
     for code, name, board in stocks:
         if code in results:
             d, net = results[code]
@@ -245,7 +205,7 @@ def main():
     ws = get_worksheet(sheet_id, "data")
     ws.clear()
     ws.update("A1", sheet_rows, value_input_option="USER_ENTERED")
-    print(f"已寫入 Google Sheet，共 {len(sheet_rows) - 1} 檔（主日期分佈：{dict(dates)}）。", flush=True)
+    print(f"已寫入 Google Sheet，共 {len(sheet_rows) - 1} 檔（日期分佈：{dict(dates)}）。", flush=True)
 
     if SAVE_CSV:
         os.makedirs("data", exist_ok=True)
