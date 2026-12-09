@@ -16,7 +16,7 @@ from google.oauth2.service_account import Credentials
 OUT_FILE = "data/主力淨買超.csv"
 SAVE_CSV = False  # 需要同時存本機 CSV 可改為 True
 
-SHEET_TAB = os.environ.get("SHEET_TAB", "data")  # 之後要切分頁可改環境變數或此處名稱
+SHEET_TAB = os.environ.get("SHEET_TAB", "data")
 MAX_DAYS = 500  # D 欄起最多保留最近 500 個交易日（左新右舊）
 FIXED_COLS = ["股票代號", "名稱", "板別"]
 
@@ -183,27 +183,33 @@ def fetch_one(code: str):
             buy_total = None
             sell_total = None
 
-            for tr in soup.find_all("tr"):
-                cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
-                if not cells:
-                    continue
-                for idx, cell in enumerate(cells):
-                    if "合計買超張數" in cell and buy_total is None:
-                        for nxt in cells[idx + 1 :]:
-                            val = parse_int(nxt)
-                            if val is not None:
-                                buy_total = val
-                                break
-                    if "合計賣超張數" in cell and sell_total is None:
-                        for nxt in cells[idx + 1 :]:
-                            val = parse_int(nxt)
-                            if val is not None:
-                                sell_total = val
-                                break
+            # 先用整頁文字精準比對「合計買超張數：XXX」與「合計賣超張數：XXX」
+            m_buy = re.search(r"合計買超張數[：:\s]*([+-]?[\d,，]+)", text)
+            m_sell = re.search(r"合計賣超張數[：:\s]*([+-]?[\d,，]+)", text)
+            if m_buy:
+                buy_total = parse_int(m_buy.group(1))
+            if m_sell:
+                sell_total = parse_int(m_sell.group(1))
+
+            # 若表格拆在不同 <td> 導致正則未命中，改逐格對應相鄰儲存格
+            if buy_total is None or sell_total is None:
+                for tr in soup.find_all("tr"):
+                    cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+                    for idx, cell in enumerate(cells):
+                        if "合計買超張數" in cell and buy_total is None and idx + 1 < len(cells):
+                            buy_total = parse_int(cells[idx + 1])
+                        if "合計賣超張數" in cell and sell_total is None and idx + 1 < len(cells):
+                            sell_total = parse_int(cells[idx + 1])
 
             if day and buy_total is not None and sell_total is not None:
+                net = buy_total - sell_total
+                if code in ("1101", "2330"):
+                    print(
+                        f"[DEBUG] {code} day={day} buy={buy_total} sell={sell_total} net={net}",
+                        flush=True,
+                    )
                 time.sleep(SLEEP_SEC)
-                return day, buy_total - sell_total
+                return day, net
             break
         except Exception:
             time.sleep(2 * (attempt + 1))
@@ -243,13 +249,11 @@ def build_rolling_rows(
                 ordered_codes.append(code)
             old_rows_map[code] = row_dict
 
-        # 若有新股票代號不在原本 A 欄，補在最後面（不打亂原有列順序）
         for code, _, _ in stocks:
             if code not in old_rows_map:
                 ordered_codes.append(code)
                 old_rows_map[code] = {"股票代號": code, "名稱": "", "板別": ""}
 
-        # 既有日期欄位（排除 A、B、C 與當天日期，避免同一天重跑重複新增）
         old_date_cols = [
             h for h in raw_headers if h and h not in FIXED_COLS and h != target_date
         ]
@@ -275,7 +279,6 @@ def build_rolling_rows(
 
         return out_rows, len(date_cols)
 
-    # 空白工作表初始化
     out_rows = [FIXED_COLS + [target_date]]
     for code, name, board in stocks:
         net_val = today_map[code] if code in today_map else "NO_DATA"
