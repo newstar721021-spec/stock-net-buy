@@ -45,13 +45,11 @@ def parse_number(text: str) -> float | None:
 
 def extract_date_str(soup: BeautifulSoup) -> str:
     full_text = soup.get_text(" ", strip=True)
-    # 優先抓 YYYY/MM/DD 或 YYYY-MM-DD
     m = re.search(r"(20\d{2})[/-](\d{1,2})[/-](\d{1,2})", full_text)
     if m:
         y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
         return f"{y:04d}/{mo:02d}/{d:02d}"
 
-    # 備援抓民國年如 115/12/08
     m_roc = re.search(r"\b(1\d{2})[/-](\d{1,2})[/-](\d{1,2})\b", full_text)
     if m_roc:
         y = int(m_roc.group(1)) + 1911
@@ -61,7 +59,7 @@ def extract_date_str(soup: BeautifulSoup) -> str:
     return datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y/%m/%d")
 
 
-def fetch_net_buy_sell(stock_code: str) -> tuple[str, float, str]:
+def fetch_net_buy_sell(stock_code: str) -> tuple[str, int | float]:
     url = BASE_URL.format(code=stock_code)
     resp = requests.get(url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
@@ -98,11 +96,11 @@ def fetch_net_buy_sell(stock_code: str) -> tuple[str, float, str]:
     else:
         net_val = round(net_diff, 2)
 
-    return date_str, net_val, f"{int(buy_total) if buy_total.is_integer() else buy_total}-{int(sell_total) if sell_total.is_integer() else sell_total}"
+    return date_str, net_val
 
 
 def get_target_codes() -> list[str]:
-    # 建議先用少量代號驗證抓取值是否與網頁一致；確認無誤後再擴充為完整代號清單
+    # 確認數值無誤後，可將完整代號清單放入此處
     codes = ["1101", "2330"]
     valid = [c.strip() for c in codes if c.strip().isdigit() and int(c.strip()) >= 1101]
     return sorted(valid, key=lambda x: int(x))
@@ -113,14 +111,14 @@ def main():
     ws = get_worksheet(sheet_id, "data")
 
     codes = get_target_codes()
-    rows = [["股票代號", "日期", "合計買賣超", "買賣明細", "狀態"]]
+    rows = [["股票代號", "日期", "合計買賣超", "狀態"]]
 
     for code in codes:
         try:
-            date_str, net_val, detail = fetch_net_buy_sell(code)
-            rows.append([code, date_str, net_val, detail, "OK"])
+            date_str, net_val = fetch_net_buy_sell(code)
+            rows.append([code, date_str, net_val, "OK"])
         except Exception as exc:
-            rows.append([code, "", "", "", f"ERR: {exc}"])
+            rows.append([code, "", "", f"ERR: {exc}"])
         time.sleep(1.0)
 
     ws.clear()
