@@ -1,3 +1,64 @@
+import json
+import os
+import re
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import gspread
+import requests
+from bs4 import BeautifulSoup
+from google.oauth2.service_account import Credentials
+
+BASE_URL = "https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco_{code}.djhtm"
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://fubon-ebrokerdj.fbs.com.tw/",
+}
+
+
+def get_worksheet(sheet_id: str, tab_name: str = "data"):
+    raw_json = os.environ["GCP_SERVICE_ACCOUNT_JSON"]
+    info = json.loads(raw_json)
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    creds = Credentials.from_service_account_info(info, scopes=scopes)
+    client = gspread.authorize(creds)
+    return client.open_by_key(sheet_id).worksheet(tab_name)
+
+
+def parse_number(text: str) -> float | None:
+    cleaned = re.sub(r"[,，\s]", "", text or "")
+    if not cleaned:
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def extract_date_str(soup: BeautifulSoup) -> str:
+    full_text = soup.get_text(" ", strip=True)
+    m = re.search(r"(20\d{2})[/-](\d{1,2})[/-](\d{1,2})", full_text)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        return f"{y:04d}/{mo:02d}/{d:02d}"
+
+    m_roc = re.search(r"\b(1\d{2})[/-](\d{1,2})[/-](\d{1,2})\b", full_text)
+    if m_roc:
+        y = int(m_roc.group(1)) + 1911
+        mo, d = int(m_roc.group(2)), int(m_roc.group(3))
+        return f"{y:04d}/{mo:02d}/{d:02d}"
+
+    return datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y/%m/%d")
+
+
 def fetch_net_buy_sell(stock_code: str) -> tuple[str, int | float]:
     url = BASE_URL.format(code=stock_code)
     resp = requests.get(url, headers=HEADERS, timeout=20)
@@ -34,6 +95,12 @@ def fetch_net_buy_sell(stock_code: str) -> tuple[str, int | float]:
     return date_str, net_val
 
 
+def get_target_codes() -> list[str]:
+    codes = ["1101", "2330"]
+    valid = [c.strip() for c in codes if c.strip().isdigit() and int(c.strip()) >= 1101]
+    return sorted(valid, key=lambda x: int(x))
+
+
 def main():
     sheet_id = os.environ["SHEET_ID"]
     ws = get_worksheet(sheet_id, "data")
@@ -52,3 +119,7 @@ def main():
     ws.clear()
     ws.update("A1", rows, value_input_option="USER_ENTERED")
     print(f"已完成更新，共處理 {len(codes)} 檔。")
+
+
+if __name__ == "__main__":
+    main()
